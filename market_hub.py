@@ -266,6 +266,7 @@ def journal(db,n,d,t):
     old=current()
     if old:return old,''
     if not open_at(n,t):return None,'Scheduled break'
+    if pd.Timestamp.now(tz='UTC')-d.index[-1]>pd.Timedelta(minutes=20):return None,'Stale'
     if d.index[-1]<t-Q or t-Q not in d.index:return None,'Awaiting boundary data'
     p,_=estimate(n,t,d)
     up=p[0]; down=p[1] if len(p)==4 else 1-up
@@ -294,7 +295,7 @@ def svg(d):
 def card(n,d,rec,msg):
     last='—'; stamp=''; graph='<div style="height:90px"></div>'
     if d is not None:
-        last=number(n,d.close.iloc[-1]);stamp=label(d.index[-1])+' ET';graph=svg(d)
+        last=number(n,d.close.iloc[-1]);stamp=label(d.index[-1])+' ET · '+str(int((pd.Timestamp.now(tz='UTC')-d.index[-1]).total_seconds()/60))+'m old';graph=svg(d)
     if rec:
         u,v,f,late=rec
         side,color=('UP','#54ddac') if u>=.55 else ('DOWN','#ff898f') if v>=.55 else ('NO TRADE','#a7b9ce')
@@ -333,6 +334,7 @@ def detail(n,d,minute):
 @st.fragment(run_every=12)
 def board(groups,focus,minute):
     now=pd.Timestamp.now(tz='UTC'); t=now.floor('15min')
+    st.subheader('Original Hub • delayed chart models')
     st.markdown(f"**{label(t)} – {(t+Q).tz_convert(ET):%I:%M %p} ET**  ·  Frozen forecasts  ·  5-minute charts")
     st.caption('EMA 5 green  /  9 yellow  /  20 blue   •   Late entries are excluded from accuracy. Each card shows its last bar time.')
     results={}; notes=[]; detail_data=None
@@ -345,6 +347,7 @@ def board(groups,focus,minute):
                 if d is not None:
                     if n==focus:detail_data=d
                     if not msg:rec,msg=journal(db,n,d,t)
+                    if now-d.index[-1]>pd.Timedelta(minutes=20):rec,msg=None,'STALE • signal hidden'
             except Exception as exc:
                 msg='Insufficient data' if isinstance(exc,ValueError) else 'Feed or model unavailable'
                 notes.append(n+' · '+str(exc)[:130])
@@ -424,7 +427,7 @@ def merge_archive(log,file):
 
 @st.fragment(run_every=60)
 def accuracy():
-    st.subheader('Forward accuracy')
+    st.subheader('Original Hub • forward accuracy against chart prices')
     st.caption('Updates every minute while open. Only resolved forecasts recorded within the first 60 seconds are scored.')
     with sqlite3.connect(DB,timeout=10) as db:
         if not db.execute("select 1 from sqlite_master where name='calls'").fetchone():
@@ -481,13 +484,201 @@ def accuracy():
         st.dataframe(recent[['Eastern','up','down','flat','ref','finish','outcome','hit']].iloc[::-1],hide_index=True)
 
 
+IDS=[('Crypto.BTC/USD', 'e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43'), ('Crypto.SOL/USD', 'ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d'), ('Crypto.ETH/USD', 'ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace'), ('Crypto.XRP/USD', 'ec5d399846a9209f3fe5881d70aae9268c94339ff9817e8d18ff19fa05eea1c8'), ('Crypto.DOGE/USD', 'dcef50dd0a4cd2dcc17e45df1676dcb336a11a61c69df7a0299b0150c672d25c'), ('Crypto.ZEC/USD', 'be9b59d178f0d6a97ab4c343bff2aa69caa1eaae3e9048a65788c529b125bb24'), ('Crypto.NEAR/USD', 'c415de8d2eba7db216527dff4b60e8f3a5311c740dadb233e13e12547e226750'), ('Crypto.HYPE/USD', '4279e31cc369bbcc2faf022b382b080e32a8e689ff20fbc530d2a603eb6cd98b'), ('Metal.XAU/USD', '765d2ba906dbc32ca17cc11f5310a89e9ee1f6420508c63861f2f8ba4ee34bb2'), ('Metal.XAG/USD', 'f2fb02c32b055c805e7238d628e5e9dadef274376114eb1f012337cabe93871e'), ('Commodities.Index.COPPER/USD', '4073f4c331bf7920a3887536093b57c78ea535e88ac09c761e5b949221c33414'), ('Metal.XPT/USD', '398e4bbc7cbf89d6648c21e08019d878967677753b3096799595c78f805a34e5'), ('Metal.XPD/USD', '80367e9664197f37d89a07a804dffd2101c479c7c4e8490501bc9d9e1e7f9021'), ('Commodities.Index.PYTHOIL/USD', '67784f72e95ac01337edb7d7bd5bbd1c03669101b7068a620df228ed4e52ef14'), ('Commodities.Index.NATGAS/USD', '45f95717fbe158e896415d1cea33814d73e54169022a8f7bcbb815ebef92f71c'), ('Commodities.Index.BRENT/USD', 'f33ce961935076ef4dc98be75cf2126046eac1bffdcd7a0fa05ccf18b746fda6'), ('InterestRate.US2Y', '7d01ec0cb9d38918cd497f97b24cb6cea5552993f5da05863886e6a2d33ee0aa'), ('InterestRate.US5Y', '7d220b081152db0d74a93d3ce383c61d0ec5250c6dd2b2cdb2d1e4b8919e1a6e'), ('InterestRate.US10Y', '9c196541230ba421baa2a499214564312a46bb47fb6b61ef63db2f70d3ce34c1'), ('InterestRate.US20Y', 'd95ba41330c700be721a7ef0931a7a995ddbf7efaac98aad11995a4822cd8dc2'), ('FX.AUD/USD', '67a6f93030420c1c9e3fe37c1ab6b77966af82f995944a9fefce357a22854a80'), ('FX.USD/MXN', 'e13b1c1ffb32f34e1be9545583f01ef385fde7f42ee66049d30570dc866b77ca'), ('FX.USD/CAD', '3112b03a41c910ed446852aacf67118cb1bec67b2cd0b9a214c58cc0eaa2ecca'), ('FX.GBP/USD', '84c2dde9633d93d1bcad84e7dc41c9d56578b7ec52fabedc1f335d673df0a7c1'), ('FX.EUR/USD', 'a995d00bb36a63cef7fd2c287dc105fc8f3d93779f062f09551b0af3e81ec30b'), ('FX.USD/JPY', 'ef2c98c804ba503c6a707e38be4dfbb16683775f195b091252bf24693042fd52')]
+import json
+API='https://external-api.kalshi.com/trade-api/v2/markets'
+NAMES=list(SYMS)
+NAMES[NAMES.index('Long bond (20Y proxy)')]='20-year yield'
+SERIES=dict(zip(NAMES,'BTC SOL ETH XRP DOGE ZEC NEAR HYPE GOLD SILVER COPPER PLATINUM PALLADIUM WTI NATGAS BRENT 2YRRATE 5YRRATE 10YRRATE NONE AUDUSD USDMXN USDCAD GBPUSD EURUSD USDJPY'.split()))
+def pyth(key):
+    r=requests.get('https://hermes.pyth.network/v2/updates/price/latest',params=[('ids[]',i) for _,i in IDS],headers={'Authorization':'Bearer '+key},timeout=10)
+    r.raise_for_status()
+    prices={}
+    byid={i:n for n,(_,i) in zip(NAMES,IDS)}
+    for obj in r.json()['parsed']:
+        p=obj['price'];k=byid.get(obj['id'].removeprefix('0x'))
+        if k:prices[k]=(float(p['price'])*10**p['expo'],int(p['publish_time']),float(p['conf'])*10**p['expo'])
+    return prices
+def markets(n,status):
+    r=requests.get(API,params={'series_ticker':'KX'+SERIES[n]+'15M','status':status,'limit':300 if status=='settled' else 5},timeout=14)
+    r.raise_for_status()
+    return [m for m in r.json()['markets'] if m['ticker'].startswith('KX'+SERIES[n]+'15M-')]
+NAMES[19]='20-year yield'
+def ticker(n,s):
+    end=pd.Timestamp(s+900,unit='s',tz='UTC').tz_convert(ET)
+    return 'KX'+SERIES[n]+'15M-'+end.strftime('%y%b%d%H%M-%M').upper()
+
+def epoch(x):return int(pd.Timestamp(x).timestamp())
+def valid(m,n,s):
+    return (m.get('ticker')==ticker(n,s) and epoch(m['open_time'])==s and epoch(m['close_time'])==s+900
+        and m.get('strike_type')=='greater_or_equal' and 'at least' in m.get('rules_primary','').lower())
+def batch(ids):
+    r=requests.get(API,params={'tickers':','.join(ids),'limit':100},timeout=10)
+    r.raise_for_status()
+    if r.headers.get('Date') and abs(time.time()-epoch(r.headers['Date']))>45:
+        raise ValueError('Old response')
+    return {m['ticker']:m for m in r.json()['markets'] if m['ticker'] in ids}
+def cb(n):
+    r=requests.get('https://api.exchange.coinbase.com/products/'+n+'-USD/ticker',timeout=8)
+    r.raise_for_status();p=r.json()
+    return float(p['price']),epoch(p['time'])
+def kmodel(n,s):
+    # Conditional historical YES frequency given the last two target changes.
+    data=markets(n,'settled')
+    rows={}
+    for m in data:
+        a=epoch(m['open_time'])
+        if (a+900<=s and m.get('settlement_ts') and epoch(m['settlement_ts'])<=s and
+            valid(m,n,a) and m.get('status')=='finalized' and m.get('result') in ('yes','no') and m.get('floor_strike') is not None):
+            rows[a]=(float(m['floor_strike']),int(m['result']=='yes'))
+    return rows
+
+def conditional(rows,s,target):
+    prices={a:v[0] for a,v in rows.items()}
+    prices[s]=target
+    def pattern(a):
+        if any(a-j*2700 not in prices for j in (0,1,2)):return None
+        return tuple(int(np.sign(prices[a-j*2700]-prices[a-(j+1)*2700])) for j in (0,1))
+    # Prior interval may not yet be finalized. Use opening targets spaced 45 minutes apart.
+    key=pattern(s)
+    if key is None:return None,0
+    ys=[v[1] for a,v in rows.items() if pattern(a)==key]
+    return ((sum(ys)+10)/(len(ys)+20) if len(ys)>=30 else None),len(ys)
+
+@st.cache_resource
+def kpool():return ThreadPoolExecutor(4),{},threading.Lock()
+def async_read(key,ttl,fn,*args):
+    workers,cache,lock=kpool()
+    with lock:
+        for k in list(cache):
+            if isinstance(k,tuple) and k[0] in ('live','resolve') and k[1]<time.time()-3600:cache.pop(k,None)
+        item=cache.setdefault(key,dict(next=0,data=None,at=0,err=''))
+        f=item.get('job')
+        if f and f.done():
+            try:
+                value,received=f.result()
+                item.update(data=value,at=received,err='',next=received+ttl)
+            except Exception as ex:
+                code=getattr(getattr(ex,'response',None),'status_code',None)
+                item.update(err=str(code or type(ex).__name__),next=time.time()+(60 if code==429 else 25),data=None)
+            item['job']=None
+        if time.time()>=item['next'] and not item.get('job'):
+            item['job']=workers.submit(lambda:(fn(*args),int(time.time())))
+        return item['data'],item['at'],item['err']
+
+def quote_pair(m):
+    try:
+        b,a=map(float,[m['yes_bid_dollars'],m['yes_ask_dollars']])
+        if 0<b<=a<1 and a-b<=.150001:return (a+b)/2
+    except (ValueError,KeyError,TypeError):pass
+    return None
+
+def settle(db,answers):
+    for tick,n,s in db.execute('select ticker,name,start from matched where result is null').fetchall():
+        m=answers.get(tick)
+        if m and valid(m,n,s) and m['status']=='finalized' and m.get('result') in ('yes','no'):
+            db.execute('update matched set result=? where ticker=?',(int(m['result']=='yes'),tick))
+
+def paired(df):
+    out=[]
+    for n,g in df.dropna(subset=['result','model','mid','base']).groupby('name'):
+        r={'Market':n,'Matched':len(g)}
+        for k in ['base','model','mid']:
+            r[k+' accuracy']=round(float(((g[k]>=.5)==g.result).mean()),3)
+            r[k+' Brier']=round(float(((g[k]-g.result)**2).mean()),4)
+        out.append(r)
+    return pd.DataFrame(out)
+
+@st.fragment(run_every=10)
+def contracts():
+    now=int(time.time());s=now//900*900
+    names=[n for n in NAMES if SERIES[n]!='NONE']
+    current,at,err=async_read(('live',s),12,batch,tuple(ticker(n,s) for n in names))
+    if now-at>40:current=None
+    st.subheader('Kalshi • '+label(pd.Timestamp(s,unit='s',tz='UTC'))+' ET')
+    st.warning('Research only • The BTC history estimate scored 47.3% on 150 past contracts versus 50.7% for a rolling majority. No trading advantage demonstrated.')
+    st.caption('YES includes equality. Targets and YES bid/ask come from Kalshi. Quote age measures retrieval, not the last trade. Confirm rules before interpreting any comparison.')
+    if not current:st.info('No recent verified batch. '+(err or 'Checking for open contracts…'))
+    else:st.caption(f'Batch retrieved {now-at} seconds ago • contracts checked against the current 15-minute window')
+    try:key=st.secrets.get('PYTH_API_KEY','')
+    except Exception:key=''
+    py,_,pe=async_read('pyth',10,pyth,key) if key else ({},0,'')
+    if pe:st.warning('Pyth unavailable • '+pe)
+    if not key:st.caption('Optional Pyth feed off. 20-year yield requires Pyth. No matching 20-year Kalshi contract verified.')
+    table=[];rules={};errors=[]
+    with sqlite3.connect(DB,timeout=15) as db:
+        db.execute('create table if not exists matched(ticker text primary key,name text,start int,recorded int,model real,mid real,base real,result int)')
+        pending=[x[0] for x in db.execute('select ticker from matched where result is null and start<? order by start desc limit 75',(s,))]
+        if pending:
+            answers,_,se=async_read(('resolve',s),90,batch,tuple(pending))
+            if answers:settle(db,answers)
+        has=db.execute("select 1 from sqlite_master where name='calls'").fetchone()
+        base={n:u for n,u in db.execute('select name,up from calls where start=? and late=0',(s,))} if has else {}
+        for n,u in base.items():
+            if n in SERIES and 'YRRATE' not in SERIES[n]:
+                db.execute('update matched set base=? where ticker=? and base is null',(u,ticker(n,s)))
+        for n in NAMES:
+            tick=ticker(n,s)
+            m=(current or {}).get(tick)
+            row={'Market':n,'Contract':'Unavailable','Target':None,'YES bid / ask':'—','History YES':'—','Samples':None,'Reference':'—','Age':'—'}
+            ref=(py or {}).get(n)
+            if ref:
+                row['Age']=str(now-ref[1])+'s'
+                row['Reference']=f'Pyth {ref[0]:.7g}' if 0<=now-ref[1]<=45 else 'Stale'
+            if n in GROUPS['Crypto']:
+                spot,_,ce=async_read(('cb',n),18,cb,n)
+                if spot:
+                    age=now-spot[1]
+                    row['Coinbase proxy']=f'{spot[0]:.7g} ({age}s)' if 0<=age<=45 else 'Stale'
+            if m and valid(m,n,s) and m['status']=='active' and m.get('floor_strike') is not None:
+                target=float(m['floor_strike']); rules[n]=m
+                row.update({'Contract':'Yield' if 'YRRATE' in tick else 'Active','Target':target,
+                  'YES bid / ask':str(m.get('yes_bid_dollars','—'))+' / '+str(m.get('yes_ask_dollars','—'))})
+                history,_,he=async_read(('training',n),600,kmodel,n,s)
+                if he:errors.append(n+' '+he)
+                if history:
+                    p,count=conditional(history,s,target)
+                    row['Samples']=count
+                    if p is not None:
+                        saved=db.execute('select model from matched where ticker=?',(tick,)).fetchone()
+                        if saved:p=saved[0]
+                        row['History YES']=f'{p:.1%}'
+                        ts=int(time.time())
+                        if s<=ts<s+60 and s<=at<=ts and ts-at<=40:
+                            baseline=None if 'YRRATE' in tick else base.get(n)
+                            db.execute('insert or ignore into matched values(?,?,?,?,?,?,?,NULL)',(tick,n,s,ts,p,quote_pair(m),baseline))
+            row['Logged']='Yes' if db.execute('select 1 from matched where ticker=?',(tick,)).fetchone() else 'No'
+            table.append(row)
+        log=pd.read_sql_query('select * from matched order by start desc',db)
+    st.dataframe(pd.DataFrame(table),hide_index=True,width='stretch')
+    if errors:st.caption('History requests being retried • '+', '.join(errors))
+    st.caption('Logged = No means the estimate is not part of the forward test. History YES is a research estimate using finalized Kalshi results. The live reference prices and bid/ask do not enter this model. Missing data stays blank. Coinbase and Pyth crypto quotes are proxies for CF Benchmarks.')
+    if rules:
+        with st.expander('Check contract rules'):
+            m=rules[st.selectbox('Contract',list(rules))]
+            st.write(m['ticker'],m['rules_primary']);st.write(m.get('rules_secondary',''))
+    with st.expander('Kalshi results • same contracts and intervals',expanded=True):
+        st.caption('Only estimates captured in the first minute are logged. Results use finalized Kalshi YES/NO. Matched comparisons require all three forecasts. Base = original Hub UP probability used as a proxy for YES. Model = History YES. Mid = YES bid/ask midpoint with spread at most 15¢. Yield contracts are never compared with futures prices. Lower Brier is better.')
+        st.write(f"{len(log)} saved · {log.result.notna().sum()} finalized")
+        if len(log):
+            complete=log.dropna(subset=['result'])
+            if len(complete):
+                st.write('History model results across all resolved contracts')
+                st.dataframe(complete.assign(correct=(complete.model>=.5)==complete.result).groupby('name').correct.agg(['count','mean']))
+            scores=paired(log)
+            if len(scores):st.dataframe(scores,hide_index=True)
+            st.download_button('Export Kalshi journal',log.to_csv(index=False),'kalshi_research.csv')
+        st.caption('History uses up to 300 prior finalized contracts. It counts YES after the same directions over two successive 45-minute target changes ending at the current opening target, requires 30 matches and adds 10 YES and 10 NO for smoothing. This is unvalidated. Timing and tie rules can differ from the baseline. No orders or profit estimates.')
+
 def main():
     st.set_page_config(page_title='Market Hub PRO · 15 minutes',layout='wide')
     a,b=st.columns([4,1])
-    a.title('Market Hub PRO')
+    a.title('Market Hub PRO V2')
     a.caption('26 markets  /  Eastern time  /  Delayed quotes  /  Paper research only')
     with b:countdown()
-    view=st.radio('View',['Charts','Accuracy'],horizontal=True)
+    view=st.radio('View',['Kalshi & sources','Charts','Accuracy'],horizontal=True)
+    with st.expander('Contract monitor and source checks',expanded=view=='Kalshi & sources'):
+        contracts()
     if view=='Accuracy':accuracy()
     x,y,z=st.columns([2,2,1])
     group=x.selectbox('Show',['All markets']+list(GROUPS))
