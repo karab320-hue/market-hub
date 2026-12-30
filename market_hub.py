@@ -372,12 +372,123 @@ def board(groups,focus,minute):
     if notes:
         with st.expander('Data notices'):st.write(notes)
 
+def score(log,now):
+    d=log.loc[(log.late==0)&log.outcome.notna()&(log.start+900<=now)&
+              ((log.recorded-log.start).between(0,59))].copy().sort_values('start')
+    p=d[['down','flat','up']].fillna(-1).to_numpy(dtype=float)
+    d['confidence']=p.max(axis=1)
+    d['signal']=d[['down','up']].max(axis=1)>=.55
+    d['actual']=np.where(d.flat.isna()&(d.outcome==0),-1,d.outcome).astype(int)
+    d['hit']=(p.argmax(axis=1)-1)==d.actual
+    d['brier']=((np.maximum(p,0)-np.eye(3)[d.actual.to_numpy()+1])**2).sum(axis=1)
+    ts=pd.to_datetime(d.start,unit='s',utc=True).dt.tz_convert(ET)
+    d['day']=ts.dt.date
+    d['hour']=ts.dt.strftime('%H:00')
+    d['band']=pd.cut(d.confidence,[0,.4,.45,.5,.55,.6,.65,.7,.8,1.01],right=False,
+       labels=['Under 40%','40–<45%','45–<50%','50–<55%','55–<60%','60–<65%','65–<70%','70–<80%','80–100%'])
+    return d
+
+def summary(d):
+    freq=d.actual.value_counts(normalize=True)
+    return {'Count':len(d),'Accuracy %':round(d.hit.mean()*100,2),
+            'Avg confidence %':round(100*d.confidence.mean(),2),'Brier':round(d.brier.mean(),4),
+            'Best constant %':round(freq.max()*100,2),'Lead (pp)':round(100*(d.hit.mean()-freq.max()),2)}
+
+def evidence(d):
+    if len(d)<200 or d.day.nunique()<14:return 'Collecting data'
+    x=pd.DataFrame({'hits':d.hit.astype(int),'count':1,**{str(i):(d.actual==i).astype(int) for i in [-1,0,1]}})
+    arr=x.groupby(d.day).sum().to_numpy()
+    draws=np.random.default_rng(11).integers(0,len(arr),(2000,len(arr)))
+    v=arr[draws].sum(axis=1)
+    lo,hi=np.quantile(100*(v[:,0]-v[:,2:].max(axis=1))/v[:,1],[.025,.975])
+    return f'{lo:+.1f} to {hi:+.1f} pp'
+
+def runs(d):
+    a=d.sort_values('start').hit
+    groups=a.ne(a.shift()).cumsum()
+    r=a.groupby(groups).agg(['first','size'])
+    def longest(v):return int(r.loc[r['first']==v,'size'].max()) if (r['first']==v).any() else 0
+    return {'Current':('W' if a.iloc[-1] else 'L')+str(int(r.iloc[-1]['size'])),
+            'Longest W':longest(True),'Longest L':longest(False)}
+
+def merge_archive(log,file):
+    a=pd.read_csv(file)[log.columns].copy()
+    for c in ['start','recorded']:
+        a[c]=pd.to_datetime(a[c],utc=True,format='mixed').map(lambda t:int(t.timestamp()))
+    for c in ['late','up','down','flat','outcome','ref','finish']:a[c]=pd.to_numeric(a[c])
+    if not (a.name.isin(SYMS)&a.late.isin([0,1])&a.outcome.fillna(0).isin([-1,0,1])&
+            a.start.mod(900).eq(0)&a.up.between(0,1)&a.down.between(0,1)&a.flat.fillna(0).between(0,1)&
+            a.flat.notna().eq(a.name.map(TYPE).isin(['Forex','Treasuries']))&
+            ((a.up+a.down+a.flat.fillna(0)-1).abs()<.00001)).all():raise ValueError()
+    return pd.concat([log,a],ignore_index=True).drop_duplicates(['name','start'],keep='first')
+
+@st.fragment(run_every=60)
+def accuracy():
+    st.subheader('Forward accuracy')
+    st.caption('Updates every minute while open. Only resolved forecasts recorded within the first 60 seconds are scored.')
+    with sqlite3.connect(DB,timeout=10) as db:
+        if not db.execute("select 1 from sqlite_master where name='calls'").fetchone():
+            st.info('Open Charts once to initialize the journal.');return
+        log=pd.read_sql_query('select * from calls',db)
+    with st.expander('Include a previous Market Hub CSV'):
+        upload=st.file_uploader('Original all_markets.csv or PRO export',type='csv')
+        st.caption('Session only. Existing server records take priority. Imported open forecasts cannot settle here.')
+        if upload:
+            try:
+                upload.seek(0);log=merge_archive(log,upload)
+                st.success('Archive included. Download the combined journal to keep it.')
+            except Exception:
+                st.error('CSV could not be read. Showing server records only.')
+    backup=log.copy()
+    for col in ['start','recorded']:backup[col]=pd.to_datetime(backup[col],unit='s',utc=True).dt.tz_convert(ET)
+    st.download_button('Save full journal',backup.to_csv(index=False),'market_hub_pro.csv')
+    x,y,z=st.columns(3)
+    mode=x.selectbox('Calls',['All forecasts','Signals only (55%+)'])
+    kind=y.selectbox('Categories',['All categories']+list(GROUPS))
+    window=z.selectbox('Ranking period',['30 days','7 days','24 hours'])
+    now=int(time.time())
+    if kind!='All categories':log=log[log.name.map(TYPE)==kind]
+    if mode.startswith('Signals'):log=log[log[['up','down']].max(axis=1)>=.55]
+    log=log[log.start>=now-30*86400]
+    d=score(log,now)
+    spans={'24 hours':86400,'7 days':604800,'30 days':2592000}
+    for col,(k,seconds) in zip(st.columns(3),spans.items()):
+        part=d[d.start>=now-seconds]
+        col.metric(k,f'{part.hit.mean():.1%}' if len(part) else '—')
+        col.caption(f'{len(part):,} scored')
+    st.caption(f'Last 30 days • {int(log.late.sum())} late excluded • {int(((log.late==0)&log.outcome.isna()).sum())} unresolved. Overall rates weight every recorded interval equally.')
+    d=d[d.start>=now-spans[window]]
+    if d.empty:
+        st.info('No eligible results in this window. Keep Market Hub open through a full interval and allow time for delayed prices.');return
+    rows=[]
+    for name,g in d.groupby('name'):
+        rows.append({'Market':name,'Classes':2 if g.flat.isna().all() else 3,**summary(g),**runs(g),'95% lead range':evidence(g)})
+    ranks=pd.DataFrame(rows).sort_values(['Lead (pp)','Count'],ascending=False)
+    st.markdown('**Market rankings by lead over the best constant prediction**')
+    st.dataframe(ranks,hide_index=True,width='stretch')
+    st.caption('The baseline always picks the most common outcome in that sample, chosen in hindsight. Lead is in percentage points. W and L count consecutive correct or incorrect scored calls, skipping missing intervals. Compare markets with the same number of classes.')
+    st.caption('95% lead range resamples Eastern calendar days 2,000 times once there are 200 calls across 14 days. A range spanning zero is inconclusive. Exploratory only. Correlation across days and testing many markets can overstate evidence.')
+    st.download_button('Save rankings',ranks.to_csv(index=False),'rankings.csv')
+    name=st.selectbox('Review one market',sorted(d.name.unique()))
+    g=d[d.name==name]
+    st.caption('Confidence is the probability of the most likely class. Compare it with observed accuracy. A lower multiclass Brier score is better.')
+    for field,title in [('band','By confidence'),('hour','By start hour • Eastern')]:
+        with st.expander(title,expanded=field=='band'):
+            st.dataframe(pd.DataFrame([{title:str(k),**summary(part)} for k,part in g.groupby(field,observed=True)]),hide_index=True)
+    with st.expander('Recent scored calls'):
+        recent=g.tail(100).copy()
+        recent['Eastern']=pd.to_datetime(recent.start,unit='s',utc=True).dt.tz_convert(ET)
+        st.dataframe(recent[['Eastern','up','down','flat','ref','finish','outcome','hit']].iloc[::-1],hide_index=True)
+
+
 def main():
-    st.set_page_config(page_title='Market Hub · 15 minutes',layout='wide')
+    st.set_page_config(page_title='Market Hub PRO · 15 minutes',layout='wide')
     a,b=st.columns([4,1])
-    a.title('Market Hub')
+    a.title('Market Hub PRO')
     a.caption('26 markets  /  Eastern time  /  Delayed quotes  /  Paper research only')
     with b:countdown()
+    view=st.radio('View',['Charts','Accuracy'],horizontal=True)
+    if view=='Accuracy':accuracy()
     x,y,z=st.columns([2,2,1])
     group=x.selectbox('Show',['All markets']+list(GROUPS))
     focus=y.selectbox('Enlarge chart',['Overview only']+list(SYMS))
